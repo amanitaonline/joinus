@@ -115,8 +115,8 @@
   #overlay { position: absolute; top: 0; left: 0; }
   #overlay.has-layers { touch-action: none; }
   #playhead { position: absolute; top: 0; left: 0; width: 3px; height: 100%; background: #fff; box-shadow: 0 0 6px rgba(0,0,0,.6); pointer-events: none; display: none; }
-  #freq-labels { display: flex; flex-direction: column-reverse; position: absolute; top: 4px; right: 6px; height: calc(100% - 8px); justify-content: space-between; pointer-events: none; }
-  .freq-lbl { font-size: 10px; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; line-height: 1; font-family: var(--font-mono); }
+  #freq-labels { position: absolute; top: 0; right: 6px; height: 100%; pointer-events: none; }
+  .freq-lbl { position: absolute; right: 0; white-space: nowrap; font-size: 10px; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; line-height: 1; font-family: var(--font-mono); }
 
   #legend-bar { height: 12px; border-radius: 99px; border: 2px solid var(--line); margin: 4px 0 3px; }
   #legend-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-soft); margin-bottom: 22px; }
@@ -133,6 +133,12 @@
     border: 2.5px solid var(--line); border-radius: 12px; padding: 6px 10px; outline: none;
   }
   input[type=text] { flex: 1; min-width: 130px; }
+  input[type=number] {
+    font-family: var(--font-mono); font-weight: 700; font-size: 13px; color: var(--ink); background: var(--card);
+    border: 2.5px solid var(--line); border-radius: 12px; padding: 6px 8px; outline: none; width: 92px;
+  }
+  input[type=number]:focus-visible { border-color: var(--accent-deep); }
+  #scale-hint { margin: -2px 0 14px; }
   input[type=text]:focus, select:focus-visible { border-color: var(--accent-deep); }
   input[type=color] {
     -webkit-appearance: none; appearance: none; width: 34px; height: 34px; padding: 0; border: 2.5px solid var(--line);
@@ -260,9 +266,7 @@
         <canvas id="spec-canvas"></canvas>
         <canvas id="overlay"></canvas>
         <div id="playhead"></div>
-        <div id="freq-labels">
-          <span class="freq-lbl" id="fl0"></span><span class="freq-lbl" id="fl1"></span><span class="freq-lbl" id="fl2"></span><span class="freq-lbl" id="fl3"></span><span class="freq-lbl" id="fl4"></span>
-        </div>
+        <div id="freq-labels"></div>
       </div>
     </div>
 
@@ -304,6 +308,27 @@
     <div class="card" id="engrave-card">
       <h3><span class="ico" data-ico="sparkle"></span>engrave</h3>
       <p class="hint">add text or a picture, drag it onto the spectogram above (pull a corner to resize), then hit engrave. you get a wav with it hidden in the sound — open it in any spectrogram viewer to see it. to <b>remove</b> something instead, drop an <b>erase box</b> over it (or tick erase mode on a text/picture to erase in that shape) and engrave.</p>
+      <div class="row" id="scale-row">
+        <label for="scale-select">shape it for</label>
+        <select id="scale-select" aria-label="which viewer's frequency stretch to match">
+          <option value="linear">linear (this viewer, most tools)</option>
+          <option value="log">audacity: logarithmic</option>
+          <option value="mel">audacity: mel</option>
+          <option value="bark">audacity: bark</option>
+          <option value="erb">audacity: ERB</option>
+          <option value="period">audacity: period</option>
+          <option value="audition">audition: log ↔ linear slider</option>
+        </select>
+        <span id="minmax-wrap" style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label for="fmin-input">min Hz</label><input type="number" id="fmin-input" min="0" step="10" value="0">
+          <label for="fmax-input">max Hz</label><input type="number" id="fmax-input" min="0" step="100" placeholder="auto">
+        </span>
+      </div>
+      <div class="row" id="bend-row" hidden>
+        <label for="bend-slider">audition bend</label>
+        <div class="range-row"><input type="range" id="bend-slider" min="0" max="100" step="1" value="33"><output id="bend-label">33</output></div>
+      </div>
+      <p class="hint" id="scale-hint"></p>
       <div class="row">
         <input type="text" id="txt-input" placeholder="type something cute…" maxlength="60" aria-label="text to engrave">
         <select id="font-select" aria-label="font">
@@ -417,6 +442,40 @@ applyTheme();
   const N = 2048, HOP = 512, NB = N / 2;
   const DYN = 45;                 // dB between darkest and brightest engraved pixel
   const HALF_PI = Math.PI / 2;
+
+  // ═══════════ display scale: how the viewer you're targeting stretches the frequency axis ═══════════
+  // pos(f) = 0 at the bottom of the display, 1 at the top. freq(p) is the inverse.
+  const SCALE_FN = {
+    log:    f => Math.log(Math.max(f, 1)),
+    mel:    f => 1127 * Math.log(1 + f / 700),
+    bark:   f => { let b = 26.81 * f / (1960 + f) - 0.53; if (b < 2) b += 0.15 * (2 - b); if (b > 20.1) b += 0.22 * (b - 20.1); return b; },
+    erb:    f => 11.17268 * Math.log(1 + 46.06538 * f / (f + 14678.49)),
+    period: f => -1 / Math.max(f, 1),
+    linear: f => f,
+  };
+  const dispCfg = { type: 'linear', fmin: 0, fmax: 0, bend: 33 };
+  function makeMap(cfg, nyq) {
+    const lin = { id: true, lo: 0, hi: nyq, pos: f => f / nyq, freq: p => p * nyq };
+    if (cfg.type === 'audition') {
+      // measured from an Audition ruler: position follows 1 - exp(-f/tau); K = nyquist/tau (0 = linear)
+      const K = (cfg.bend / 100) * 12;
+      if (K < 0.05) return lin;
+      const lam = K / nyq, den = 1 - Math.exp(-K);
+      return { id: false, lo: 0, hi: nyq, pos: f => (1 - Math.exp(-lam * f)) / den, freq: p => -Math.log(1 - p * den) / lam };
+    }
+    let lo = Math.max(0, cfg.fmin || 0), hi = cfg.fmax > 0 ? Math.min(cfg.fmax, nyq) : nyq;
+    if (hi <= lo + 1) { lo = 0; hi = nyq; }
+    if (cfg.type === 'linear') {
+      if (lo === 0 && hi === nyq) return lin;
+      return { id: false, lo, hi, pos: f => (f - lo) / (hi - lo), freq: p => lo + p * (hi - lo) };
+    }
+    const fn = SCALE_FN[cfg.type] || SCALE_FN.log;
+    const l2 = (cfg.type === 'log' || cfg.type === 'period') ? Math.max(lo, 1) : lo;
+    const g0 = fn(l2), span = fn(hi) - g0;
+    const freq = p => { let a = l2, b = hi; const t = g0 + p * span; for (let i = 0; i < 48; i++) { const m = (a + b) / 2; if (fn(m) < t) a = m; else b = m; } return (a + b) / 2; };
+    return { id: false, lo: l2, hi, pos: f => (fn(f) - g0) / span, freq };
+  }
+  const curMap = () => makeMap(dispCfg, audioBuffer ? audioBuffer.sampleRate / 2 : 22050);
 
   // fast iterative FFT (in place) -------------------------------------------
   const REV = new Uint16Array(N), COS = new Float32Array(N / 2), SIN = new Float32Array(N / 2);
@@ -544,6 +603,7 @@ applyTheme();
   function setBuffer(buf) {
     stopPlayback();
     audioBuffer = buf; window._spectroAudioBuffer = buf;
+    refreshScaleUI();
     renderMeta(buf);
     drawWaveform(buf);
     computeAndDraw();
@@ -653,13 +713,13 @@ applyTheme();
     }
     spectrogramData = { magMatrix, numFrames, numBins: NB, sampleRate: audioBuffer.sampleRate, gmax };
     drawSpectrogram();
-    updateFreqLabels(audioBuffer.sampleRate);
   }
 
   function drawSpectrogram() {
     const { magMatrix, numFrames, numBins, gmax } = spectrogramData;
     const W = specWrap.clientWidth - 5, H = Math.min(340, Math.round(W * 0.45));
-    specCanvas.width = numFrames; specCanvas.height = numBins;
+    const sm = curMap(), R = sm.id ? numBins : 1024;
+    specCanvas.width = numFrames; specCanvas.height = R;
     const zw = Math.round(specWrap.clientWidth * currentZoom);
     specCanvas.style.width = zw + 'px'; specCanvas.style.height = H + 'px';
     specInner.style.width = zw + 'px'; specInner.style.height = H + 'px';
@@ -667,22 +727,61 @@ applyTheme();
 
     const map = COLORMAPS[colormapSel.value], lut = makeLUT(map);
     const range = +rangeSlider.value, floor = Math.max(gmax, -20) - range;   // silent audio stays dark
-    const img = specCtx.createImageData(numFrames, numBins), d = img.data;
-    for (let f = 0; f < numFrames; f++) {
-      const col = magMatrix[f];
-      for (let k = 0; k < numBins; k++) {
-        let t = (col[k] - floor) / range; t = t < 0 ? 0 : t > 1 ? 1 : t;
-        const li = Math.round(t * 255) * 3, idx = ((numBins - 1 - k) * numFrames + f) * 4;
-        d[idx] = lut[li]; d[idx + 1] = lut[li + 1]; d[idx + 2] = lut[li + 2]; d[idx + 3] = 255;
+    const img = specCtx.createImageData(numFrames, R), d = img.data;
+    if (sm.id) {
+      for (let f = 0; f < numFrames; f++) {
+        const col = magMatrix[f];
+        for (let k = 0; k < numBins; k++) {
+          let t = (col[k] - floor) / range; t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const li = Math.round(t * 255) * 3, idx = ((numBins - 1 - k) * numFrames + f) * 4;
+          d[idx] = lut[li]; d[idx + 1] = lut[li + 1]; d[idx + 2] = lut[li + 2]; d[idx + 3] = 255;
+        }
+      }
+    } else {
+      // each display row -> the bins it covers (peak-hold where many bins squeeze into one row, smooth where few)
+      const bpb = spectrogramData.sampleRate / 2 / numBins, rLo = new Float32Array(R), rHi = new Float32Array(R), rC = new Float32Array(R);
+      for (let r = 0; r < R; r++) {
+        rHi[r] = Math.min(numBins - 1, sm.freq(1 - r / R) / bpb);
+        rLo[r] = Math.max(0, sm.freq(1 - (r + 1) / R) / bpb);
+        rC[r] = Math.min(numBins - 1, Math.max(0, sm.freq(1 - (r + 0.5) / R) / bpb));
+      }
+      for (let f = 0; f < numFrames; f++) {
+        const col = magMatrix[f];
+        for (let r = 0; r < R; r++) {
+          let v; const a = rLo[r], b = rHi[r];
+          if (b - a > 1) { v = -Infinity; for (let k = Math.ceil(a), ke = Math.floor(b); k <= ke; k++) if (col[k] > v) v = col[k]; if (v === -Infinity) v = col[Math.round(rC[r])]; }
+          else { const c = rC[r], k0 = Math.floor(c), k1 = Math.min(numBins - 1, k0 + 1), fr = c - k0; v = col[k0] * (1 - fr) + col[k1] * fr; }
+          let t = (v - floor) / range; t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const li = Math.round(t * 255) * 3, idx = (r * numFrames + f) * 4;
+          d[idx] = lut[li]; d[idx + 1] = lut[li + 1]; d[idx + 2] = lut[li + 2]; d[idx + 3] = 255;
+        }
       }
     }
     specCtx.putImageData(img, 0, 0);
     $('legend-bar').style.background = `linear-gradient(to right, ${map.map((c, i) => `rgb(${c[0]},${c[1]},${c[2]}) ${(i / (map.length - 1) * 100).toFixed(0)}%`).join(', ')})`;
+    updateFreqLabels();
     syncOverlay();
   }
 
-  function updateFreqLabels(sr) {
-    [0, .25, .5, .75, 1].forEach((fr, i) => { const f = fr * sr / 2; $('fl' + i).textContent = f >= 1000 ? (f / 1000).toFixed(1) + 'k' : Math.round(f) + 'Hz'; });
+  const fmtHz = f => f >= 1000 ? +(f / 1000).toFixed(1) + 'k' : Math.round(f) + 'Hz';
+  function updateFreqLabels() {
+    const el = $('freq-labels'); if (!el) return; el.innerHTML = '';
+    if (!audioBuffer) return;
+    const nyq = audioBuffer.sampleRate / 2, sm = curMap(), H = specInner.clientHeight || 300;
+    let ticks;
+    if (sm.id) ticks = [0, .25, .5, .75, 1].map(fr => fr * nyq);
+    else {
+      ticks = [sm.lo, sm.hi]; const taken = ticks.map(f => sm.pos(f) * H);
+      [100, 200, 300, 500, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 10000, 12000, 15000, 18000, 20000].filter(f => f > sm.lo && f < sm.hi).forEach(f => {
+        const y = sm.pos(f) * H; if (taken.every(t => Math.abs(t - y) >= 16)) { ticks.push(f); taken.push(y); }
+      });
+    }
+    ticks.forEach(f => {
+      const p = Math.min(1, Math.max(0, sm.pos(f))), s = document.createElement('span');
+      s.className = 'freq-lbl'; s.textContent = fmtHz(f); s.style.bottom = (p * 100) + '%';
+      s.style.transform = `translateY(${p < 0.03 ? 0 : p > 0.97 ? 100 : 50}%)`;
+      el.appendChild(s);
+    });
   }
 
   // colormap + custom pickers
@@ -976,13 +1075,27 @@ applyTheme();
     const LS = Array.isArray(useLayers) ? useLayers : layers;
     if (!LS.length) { setStatus('add some text, a picture or an erase box first ✧'); return; }
     const nF = spectrogramData.numFrames;
+    // which viewer's stretch to bake in (an engraving being removed keeps the one it was made with)
+    const cfg = (removedId && LS[0].mapCfg) ? LS[0].mapCfg : { ...dispCfg };
+    const gmap = makeMap(cfg, audioBuffer.sampleRate / 2), RD = gmap.id ? NB : 2048;
+    let R0 = null, R1 = null;
+    if (!gmap.id) {
+      R0 = new Int32Array(NB).fill(-1); R1 = new Int32Array(NB).fill(-1);
+      const bpb = audioBuffer.sampleRate / 2 / NB;
+      for (let k = 1; k < NB; k++) {
+        const pa = gmap.pos((k - 0.5) * bpb), pb = gmap.pos((k + 0.5) * bpb);
+        if (pb < 0 || pa > 1) continue;
+        const r0 = Math.max(0, Math.floor((1 - Math.min(pb, 1)) * RD)), rb = Math.ceil((1 - Math.max(pa, 0)) * RD) - 1;
+        R0[k] = r0; R1[k] = Math.min(RD - 1, Math.max(r0, rb));
+      }
+    }
     const prep = LS.map(L => {
-      const dw = L.w * nF, dh = L.h * NB;
-      return { erase: !!L.erase, c: prescale(L.mask, Math.max(1, Math.min(Math.round(dw), 16384)), Math.max(1, Math.min(Math.round(dh), 4096))), dx: L.x * nF, dy: L.y * NB, dw, dh };
+      const dw = L.w * nF, dh = L.h * RD;
+      return { erase: !!L.erase, c: prescale(L.mask, Math.max(1, Math.min(Math.round(dw), 16384)), Math.max(1, Math.min(Math.round(dh), 4096))), dx: L.x * nF, dy: L.y * RD, dw, dh };
     });
     const fmin = Math.max(0, Math.floor(Math.min(...prep.map(p => p.dx))));
     const fmax = Math.min(nF, Math.ceil(Math.max(...prep.map(p => p.dx + p.dw))));
-    if (fmax <= fmin || prep.every(p => p.dy + p.dh <= 0 || p.dy >= NB)) { setStatus('your engraving is off the edge of the spectogram — drag it back on ✧'); return; }
+    if (fmax <= fmin || prep.every(p => p.dy + p.dh <= 0 || p.dy >= RD)) { setStatus('your engraving is off the edge of the spectogram — drag it back on ✧'); return; }
 
     busy = true; $('engrave-btn').disabled = true; stopPlayback();
     const prog = $('eng-progress'); prog.hidden = false; const bar = prog.firstElementChild; bar.style.width = '0%';
@@ -1004,25 +1117,31 @@ applyTheme();
     let done = 0;
     for (let c0 = fmin; c0 < fmax; c0 += CH) {
       const c1 = Math.min(fmax, c0 + CH), cw = c1 - c0;
-      mc.width = cw; mc.height = NB;
+      mc.width = cw; mc.height = RD;
+      const alphaAt = (data, col, k) => {
+        if (!R0) return data[((NB - 1 - k) * cw + col) * 4 + 3];
+        const r0 = R0[k]; if (r0 < 0) return 0;
+        let m = 0; for (let r = r0, r1 = R1[k]; r <= r1; r++) { const a = data[(r * cw + col) * 4 + 3]; if (a > m) m = a; }
+        return m;
+      };
       const mx = mc.getContext('2d', { willReadFrequently: true });
       mx.imageSmoothingQuality = 'high'; mx.setTransform(1, 0, 0, 1, -c0, 0);
       prep.forEach(p => { if (!p.erase) mx.drawImage(p.c, p.dx, p.dy, p.dw, p.dh); });
-      const px = mx.getImageData(0, 0, cw, NB).data;
+      const px = mx.getImageData(0, 0, cw, RD).data;
       let pxe = null;
       if (doErase) {
-        mce.width = cw; mce.height = NB;
+        mce.width = cw; mce.height = RD;
         const ex = mce.getContext('2d', { willReadFrequently: true });
         ex.imageSmoothingQuality = 'high'; ex.setTransform(1, 0, 0, 1, -c0, 0);
         prep.forEach(p => { if (p.erase) ex.drawImage(p.c, p.dx, p.dy, p.dw, p.dh); });
-        pxe = ex.getImageData(0, 0, cw, NB).data;
+        pxe = ex.getImageData(0, 0, cw, RD).data;
       }
 
       for (let f = c0; f < c1; f++) {
         const col = f - c0; let any = false;
-        for (let k = 0; k < NB; k++) { const a = px[((NB - 1 - k) * cw + col) * 4 + 3]; bm[k] = a; if (a > 9) any = true; }
+        for (let k = 0; k < NB; k++) { const a = alphaAt(px, col, k); bm[k] = a; if (a > 9) any = true; }
         let anyE = false;
-        if (pxe) for (let k = 0; k < NB; k++) { const a = pxe[((NB - 1 - k) * cw + col) * 4 + 3]; em[k] = a; if (a > 9) anyE = true; }
+        if (pxe) for (let k = 0; k < NB; k++) { const a = alphaAt(pxe, col, k); em[k] = a; if (a > 9) anyE = true; }
         if (!any && !anyE) continue;
         const off = f * HOP;
 
@@ -1081,7 +1200,7 @@ applyTheme();
     lastWavBlob = encodeWav(out, sr);
     engraved.forEach(L => { L.coef *= gFactor; });
     if (removedId) engraved = engraved.filter(l => l.id !== removedId);
-    else { LS.forEach(L => { if (!L.erase) { L.phases = { c: ph0c, s: ph0s }; L.coef = es * gFactor; engraved.push(L); } }); layers = []; selectedId = null; renderChips(); }
+    else { LS.forEach(L => { if (!L.erase) { L.phases = { c: ph0c, s: ph0s }; L.coef = es * gFactor; L.mapCfg = cfg; engraved.push(L); } }); layers = []; selectedId = null; renderChips(); }
     renderEngraved();
     setBuffer(nb);
     bar.style.width = '100%';
@@ -1099,6 +1218,36 @@ applyTheme();
     engraved = []; renderEngraved();
     setBuffer(originalBuffer); setStatus('back to the original ✧');
   });
+
+  // ═══════════ "shape it for" controls ═══════════
+  const HINTS = {
+    linear: 'flat, evenly spaced frequencies: what this viewer shows by default, and what most tools show. no bending needed.',
+    log: 'pre-bends your picture so it looks straight in Audacity\'s logarithmic spectrogram. set min / max Hz to match Audacity\'s Spectrogram Settings (Min and Max frequency).',
+    mel: 'pre-bends for Audacity\'s mel scale. set min / max Hz to match Audacity\'s Spectrogram Settings.',
+    bark: 'pre-bends for Audacity\'s bark scale. set min / max Hz to match Audacity\'s Spectrogram Settings.',
+    erb: 'pre-bends for Audacity\'s ERB scale. set min / max Hz to match Audacity\'s Spectrogram Settings.',
+    period: 'pre-bends for Audacity\'s period scale. set min / max Hz to match Audacity\'s Spectrogram Settings.',
+    audition: 'Audition\'s ruler bends smoothly (right-click the spectral ruler: more logarithmic / more linear). slide until the labels on the left edge of the spectogram sit where Audition\'s do. 33 is matched to a ruler screenshot. it always spans 0 Hz to the top.',
+  };
+  function refreshScaleUI() {
+    const t = $('scale-select').value, nyq = audioBuffer ? audioBuffer.sampleRate / 2 : 22050;
+    $('minmax-wrap').style.display = t === 'audition' ? 'none' : 'inline-flex';
+    $('bend-row').hidden = t !== 'audition';
+    $('fmax-input').placeholder = Math.round(nyq) + ' (auto)';
+    $('scale-hint').textContent = HINTS[t] + (layers.length ? ' your layers stay where they are on screen, so they get re-bent too.' : '');
+  }
+  function onScaleChange() {
+    dispCfg.type = $('scale-select').value;
+    dispCfg.fmin = Math.max(0, +$('fmin-input').value || 0);
+    dispCfg.fmax = Math.max(0, +$('fmax-input').value || 0);
+    dispCfg.bend = +$('bend-slider').value;
+    $('bend-label').textContent = dispCfg.bend;
+    refreshScaleUI();
+    if (spectrogramData && !busy) drawSpectrogram();
+    if (spectrogramData) setStatus(dispCfg.type === 'linear' ? 'back to linear ✧' : 'the spectogram is now drawn the way ' + ($('scale-select').selectedOptions[0].textContent) + ' stretches it. place your engraving and hit engrave ✧');
+  }
+  ['scale-select', 'fmin-input', 'fmax-input', 'bend-slider'].forEach(id => $(id).addEventListener(id === 'scale-select' ? 'change' : 'input', onScaleChange));
+  refreshScaleUI();
 })();
 </script>
 </body>
