@@ -2818,4 +2818,48 @@ for(const t in sets)q(t).addEventListener('click',()=>show(t));
 show('navG');
 })();
 </script>
+<style>
+#vstyles{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#vstyles button{display:flex;flex-direction:column;gap:4px;align-items:center;padding:4px!important;margin:0;font-size:11px}
+#vstyles img{width:100%;aspect-ratio:4/3;object-fit:cover;pointer-events:none;border-radius:4px;background:#0004}
+</style>
+<script>
+(()=>{
+const q=id=>document.getElementById(id);let run=0,made=false,source=null;
+const buttons=[...q('vstyles').children];
+buttons.forEach(b=>{const i=new Image();i.alt='';b.prepend(i)});
+// stand-in scene until a picture is loaded
+function sample(){
+ const c=document.createElement('canvas');c.width=640;c.height=480;const g=c.getContext('2d'),sky=g.createLinearGradient(0,0,0,480);
+ sky.addColorStop(0,'#123a7a');sky.addColorStop(1,'#9cc4e8');g.fillStyle=sky;g.fillRect(0,0,640,480);
+ const dot=(x,y,r,col)=>{g.fillStyle=col;g.beginPath();g.arc(x,y,r,0,7);g.fill()};
+ dot(250,170,90,'#f0402a');dot(380,140,80,'#f2b6c6');g.fillStyle='#f4f1ea';g.fillRect(230,290,190,190);dot(325,265,55,'#d9a98c');
+ return c;
+}
+const load=src=>new Promise((r,j)=>{const i=new Image();i.onload=()=>r(i);i.onerror=j;i.src=src});
+async function thumbs(){
+ const mine=++run;made=true;
+ try{
+  const img=await load((source||sample()).toDataURL('image/jpeg',.9));
+  for(let n=0;n<styles.length;n++){
+   if(mine!==run)return;
+   // same engine as the big preview, so each thumbnail is the real effect
+   const url=await new Promise(r=>vaporwave(img,{...DEF,...styles[n],thumb:mine+'-'+n},r));
+   const t=await load(url),c=document.createElement('canvas');c.width=160;c.height=120;c.getContext('2d').drawImage(t,0,0,160,120);
+   buttons[n].firstChild.src=c.toDataURL('image/jpeg',.85);
+   await new Promise(r=>setTimeout(r,30));
+  }
+ }catch(e){made=false}
+}
+async function use(file){
+ if(!file||!file.type.startsWith('image/'))return;
+ const url=URL.createObjectURL(file);
+ try{const i=await load(url),k=Math.min(1,640/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=Math.round(i.width*k);c.height=Math.round(i.height*k);c.getContext('2d').drawImage(i,0,0,c.width,c.height);source=c;thumbs()}catch(e){}
+ URL.revokeObjectURL(url);
+}
+q('navV').addEventListener('click',()=>{if(!made)thumbs()});
+q('vfile').addEventListener('change',e=>use(e.target.files[0]));
+addEventListener('drop',e=>{if(!q('vapor').hidden)use(e.dataTransfer.files[0])});
+})();
+</script>
 </body></html>
